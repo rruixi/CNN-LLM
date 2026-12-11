@@ -1,0 +1,21 @@
+# Environments & caches
+.venv/
+.uv-cache/
+__pycache__/
+*.pyc
+*.pyo
+
+# Large datasets, checkpoints & downloaded arena models
+data/
+data_*/
+checkpoints/
+checkpoints_*/
+arena/
+*.pt
+*.bin
+*.safetensors
+*.tar.gz
+*.zip
+*.parquet
+*.jsonl
+tokenizer*.json
