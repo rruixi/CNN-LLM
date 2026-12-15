@@ -1,10 +1,38 @@
-# Looped Pure-CNN LLM (57.34M, 1K Context)
+# CNN-LLM: Looped Conv & Hybrid Conv-Attn LLMs (57M → 128M 8K)
 
-一个在单卡 **RTX 5070 Ti (16 GB, BF16)** 上从零设计、排雷并跑通 **Pretrain → Mid-train → Coda-Only SFT → DPO** 全四阶段的 **100% 纯血因果卷积语言模型**（零 Attention、零 KV Cache）。
+在单张消费级显卡 **RTX 5070 Ti (16 GB VRAM, BF16, CUDA 12.8)** 上从零设计、排雷并完整跑通三代架构演进的开源研究仓库：
+
+| 代际 | 模型 | 参数量 | 上下文 | 架构 | HuggingFace 权重 |
+|---|---|---:|---:|---|---|
+| **v2 旗舰** | **Hybrid-128M-Base** | **128.68M** | **8K** | `2 ins + (4 ins + 1 voc + 10 ins + 1 voc)×3 + (3 ins + 1 voc)` | [rruixi32/Hybrid-128M-Base](https://huggingface.co/rruixi32/Hybrid-128M-Base) |
+| v1.5 过渡 | Hybrid-57M (4K 中文) | 57.08M | 4K | 循环多尺度卷积 + 稀疏全局注意力 | 见 `TECHNICAL_REPORT_57M_HYBRID.md` |
+| v1 基线 | Looped Pure-CNN-57M | 57.34M | 1K | 100% 纯血因果卷积（0% Attention） | [rruixi32/Looped-Pure-CNN-57M-Base](https://huggingface.co/rruixi32/Looped-Pure-CNN-57M-Base) |
 
 ---
 
-## 1. 核心架构设计（`model.py`）
+## 0. 最新旗舰：Hybrid-128M (8K 中英双语混合架构)
+
+- **核心拓扑 (`model_hybrid_128m.py`)**：`Prelude(2 ins) → Core(4 ins + 1 voc + 10 ins + 1 voc) × K → Coda(3 ins + 1 voc)`。唯一 22 层，`K=3` 展开至 **54 有效层（47 `ins` + 7 `voc`）**；`d_model=640`, `ffn_hidden=1920` (SwiGLU), GQA 5:1 (`10:2`, `head_dim=64`), QK-Norm, RoPE (`theta=100,000`), 32K 双语词表（Weight Tying）。
+- **低 KV Cache & 可插拔 Coda**：8K 单序列纯注意力 KV Cache 仅 **28 MiB**（约为同参 23 层纯 Transformer 92 MiB 的 **30.4%**）；19.49M Coda 模块内置 1 层全局 `voc`，支持仅导出 **37.12 MiB** 独立风格卡带并实现 `A → B → A` **100% 比特级无损热切换**（单层 `voc_only` 仅 4.67M / 8.91 MiB 即可取得完整 Coda 49.9% 的风格适配降幅）。
+- **训练投入**：Stage 1（4K，2.844B tokens / 2.20 Epochs）+ Stage 2（8K 长程退火，62.91M tokens）+ Stage 3（双轨后训练：12K 差分 LR SFT + Coda-Only DPO + 5K 成组反事实条件执行修复 + Coda-Only 风格卡带）。
+
+### 核心实测成绩（BF16, `K=3`）
+- **OOD-48 双语分布外标尺**：Stage 2 Base 均值 BPB **`1.4677`**（中文 BPC `4.7498`），Stage 3A 助手 **`1.4810`**（`K=1→2→3` 曲线：`1.6308 → 1.4913 → 1.4837`）。
+- **ARC-Easy 全量（2,376 题, 0-shot）**：S1 `40.45%` / S2 `39.98%` / S3A `38.85%`（同口径高于 MiniMind2 `26.43%`）。
+- **8K NIAH MCQ 回归**：`512 / 2048 / 3500` 三档 **100%**，`7500` 档 **8/10 (80%)**。
+- **条件执行（全新实体隔离 100 题，20 组 × 5 互斥指令）**：`JSON Parse 100%`、`JSON Exact 86.25%`、`禁 JSON 改纯文本 100%`、`5-Way Group Exact 70.0%`。
+- **同预算 23 层标准 Transformer-128M（`128.46M`）4,000 步早期对照**：同 32K 词表与数据流下，Hybrid 在 `Step 2000/3000` 领先、在 `Step 4000` 与 Transformer 呈分域分化（`zh_logic -0.202` / `en_general -0.117` 领先，`code +0.243` / `zh_general +0.271` 落后）。
+
+![Hybrid-128M Benchmark Comparison](figures/stage3a_benchmark_comparison.png)
+
+### 快速推理（Hybrid-128M-Base）
+```bash
+python generate_128m.py --ckpt best.pt --tokenizer-path tokenizer_bilingual_32k.json --prompt "人工智能正在改变现代医疗，" --max-new-tokens 160
+```
+
+---
+
+## 1. 初代基线：Looped Pure-CNN LLM (57.34M, 1K Context)（`model.py`）
 
 为了在不引入任何 Attention 的前提下突破传统 CNN 的有效感受野衰减与深度瓶颈，模型采用 **三段式循环深度拓扑（Recurrent-Depth Pure-CNN）**：
 
